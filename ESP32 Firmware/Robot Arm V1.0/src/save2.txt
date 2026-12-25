@@ -1,0 +1,768 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <TFT_eSPI.h>
+#include <lvgl.h>
+#include <ESP32Servo.h>
+#include <math.h>
+
+// ============================ 硬件配置 ============================
+#define TFT_CS_PIN   5
+#define TFT_DC_PIN   2
+#define TFT_RST_PIN  4
+#define TFT_MOSI_PIN 23
+#define TFT_SCLK_PIN 18
+#define TFT_MISO_PIN 19
+
+// 触摸屏引脚（XPT2046）
+#define TOUCH_CS_PIN   16
+#define TOUCH_IRQ_PIN  17  // 可选的触摸中断引脚
+
+#define UART0_RX_PIN 3
+#define UART0_TX_PIN 1
+#define UART1_RX_PIN 9
+#define UART1_TX_PIN 10
+
+#define SERVO1_PIN 13
+#define SERVO2_PIN 12
+#define SERVO3_PIN 14
+#define SERVO4_PIN 27
+
+#define BAUDRATE 115200
+#define BUFFER_SIZE 128
+#define MIN_ANGLE 0
+#define MAX_ANGLE 180
+
+// LVGL配置
+#define LVGL_TICK_PERIOD_MS 10
+#define LVGL_BUFFER_SIZE (320 * 40)
+#define LVGL_REFRESH_RATE 30
+
+// SPI配置 - 保持高速
+#define SPI_FREQUENCY  60000000
+#define DMA_BUFFER_SIZE 4096
+
+// FreeRTOS配置
+#define GUI_TASK_STACK_SIZE 10240
+#define SERIAL_TASK_STACK_SIZE 4096
+#define SERVO_TASK_STACK_SIZE 4096
+
+// 触摸屏校准参数（需要根据实际屏幕调整）
+#define TOUCH_MIN_X 200
+#define TOUCH_MAX_X 3800
+#define TOUCH_MIN_Y 150
+#define TOUCH_MAX_Y 3900
+#define TOUCH_ROTATION 1
+
+#ifndef PI
+#define PI 3.14159265358979323846
+#endif
+
+#define SCREEN_ROTATION 1
+#define SCREEN_WIDTH 320
+#define SCREEN_HEIGHT 240
+
+// ============================ 全局变量声明 ============================
+static TFT_eSPI tft = TFT_eSPI();
+static lv_disp_draw_buf_t draw_buf;
+static lv_color_t buf1[LVGL_BUFFER_SIZE];
+static lv_color_t buf2[LVGL_BUFFER_SIZE];
+static lv_disp_drv_t disp_drv;
+static bool is_dma_busy = false;
+
+// 触摸屏相关
+static lv_indev_drv_t indev_drv;
+static lv_indev_t* touch_indev;
+
+// FreeRTOS句柄
+QueueHandle_t dataQueue;
+QueueHandle_t guiEventQueue;
+SemaphoreHandle_t servoMutex;
+SemaphoreHandle_t guiMutex;
+SemaphoreHandle_t spiMutex;
+
+// 任务句柄
+TaskHandle_t guiTaskHandle = NULL;
+TaskHandle_t receiveTaskHandle = NULL;
+TaskHandle_t transmitTaskHandle = NULL;
+TaskHandle_t servoTaskHandle = NULL;
+
+float currentServoAngles[4] = {90.0, 90.0, 90.0, 90.0};
+Servo servos[4];
+volatile uint8_t guiScreenSwitchFlag = 0;
+uint8_t lastSwitchFlag = 0;
+
+// 刷新率控制
+static uint32_t last_frame_time = 0;
+static uint32_t target_frame_interval = 33; // 30Hz
+
+// 性能监控
+static uint32_t gui_frame_count = 0;
+static uint32_t last_fps_time = 0;
+static float current_fps = 0.0f;
+
+// 触摸屏状态
+static bool touch_calibrated = false;
+static uint16_t touch_cal_data[5]; // 触摸校准数据
+
+// ============================ 数据结构定义 ============================
+typedef struct {
+    float data[6];
+    TickType_t timestamp;
+} DataPacket;
+
+typedef enum {
+    GUI_EVENT_NONE = 0,
+    GUI_EVENT_DATA_RECEIVED,
+    GUI_EVENT_SERVO_MOVED,
+    GUI_EVENT_ERROR
+} GuiEventId;
+
+typedef struct {
+    GuiEventId event_id;
+    float data[6];
+    uint32_t timestamp;
+} GuiEvent;
+
+typedef enum {
+    GUI_STATE_LOAD,
+    GUI_STATE_MAIN
+} GuiState;
+
+static GuiState currentGuiState = GUI_STATE_LOAD;
+
+// ============================ GUI界面定义 ============================
+typedef struct {
+    lv_obj_t* load;
+    lv_obj_t* main;
+    lv_obj_t* label_data1;
+    lv_obj_t* label_data2;
+    lv_obj_t* label_servo1;
+    lv_obj_t* label_fps;
+} GuiScreens;
+
+static GuiScreens guiScreens;
+
+// ============================ TFT_eSPI触摸屏函数 ============================
+// 触摸屏读取函数 - 使用TFT_eSPI内置的触摸功能
+static bool touchpad_read(lv_indev_drv_t* indev_drv, lv_indev_data_t* data) {
+    static int16_t last_x = 0;
+    static int16_t last_y = 0;
+    static uint32_t last_touch_time = 0;
+    
+    uint16_t x = 0, y = 0;
+    uint8_t z = 0; // 触摸压力值
+    
+    // 使用TFT_eSPI的内置触摸函数读取触摸数据
+    bool touched = tft.getTouch(&x, &y, 600); // 600是触摸灵敏度阈值
+    
+    if (touched) {
+        // 获取触摸压力值（可选）
+        z = tft.getTouchRawZ();
+        
+        // 根据屏幕旋转调整坐标
+        switch (SCREEN_ROTATION) {
+            case 0: // 0度
+                // 不需要调整
+                break;
+            case 1: // 90度
+                // 交换x和y，并调整y值
+                int16_t temp = x;
+                x = y;
+                y = 4095 - temp; // XPT2046的分辨率是4096
+                break;
+
+        }
+        
+        // 应用校准（如果需要）
+        if (touch_calibrated) {
+            // 使用校准数据转换坐标
+            int32_t tx = (int32_t)((touch_cal_data[0] * (int32_t)x) +
+                                 (touch_cal_data[1] * (int32_t)y) +
+                                 touch_cal_data[2]) / touch_cal_data[6];
+            int32_t ty = (int32_t)((touch_cal_data[3] * (int32_t)x) +
+                                 (touch_cal_data[4] * (int32_t)y) +
+                                 touch_cal_data[5]) / touch_cal_data[6];
+            
+            x = constrain(tx, 0, SCREEN_WIDTH - 1);
+            y = constrain(ty, 0, SCREEN_HEIGHT - 1);
+        } else {
+            // 简单线性映射
+            x = map(x, TOUCH_MIN_X, TOUCH_MAX_X, 0, SCREEN_WIDTH - 1);
+            y = map(y, TOUCH_MIN_Y, TOUCH_MAX_Y, 0, SCREEN_HEIGHT - 1);
+        }
+        
+        // 限制坐标在屏幕范围内
+        x = constrain(x, 0, SCREEN_WIDTH - 1);
+        y = constrain(y, 0, SCREEN_HEIGHT - 1);
+        
+        last_x = x;
+        last_y = y;
+        last_touch_time = millis();
+        
+        data->point.x = x;
+        data->point.y = y;
+        data->state = LV_INDEV_STATE_PR;
+        
+        // 调试输出（可选）
+        // static uint32_t last_debug = 0;
+        // if (millis() - last_debug > 100) {
+        //     Serial.printf("Touch: %d,%d (raw: %d,%d)\n", x, y, tft.getTouchRawX(), tft.getTouchRawY());
+        //     last_debug = millis();
+        // }
+    } else {
+        // 没有触摸
+        data->point.x = last_x;
+        data->point.y = last_y;
+        data->state = LV_INDEV_STATE_REL;
+        
+        // 如果超过500ms没有触摸，重置最后坐标
+        if (millis() - last_touch_time > 500) {
+            last_x = 0;
+            last_y = 0;
+        }
+    }
+    
+    return false;
+}
+
+// 触摸屏初始化
+void touch_init() {
+    // TFT_eSPI库会自动初始化触摸屏
+    // 我们只需要确保User_Setup.h中的配置正确
+    
+    // 检查触摸屏是否连接正常
+    uint16_t x, y;
+    bool touched = tft.getTouch(&x, &y, 600);
+    
+    if (touched) {
+        Serial.println("Touch screen detected and working");
+    } else {
+        Serial.println("Touch screen not detected or not working");
+        // 可以在这里添加触摸屏校准程序
+    }
+    
+    // 设置触摸屏旋转（如果需要）
+    // tft.setTouchRotation(SCREEN_ROTATION);
+    
+    // 设置触摸屏校准参数
+    // 这些值需要根据实际屏幕校准得到
+    touch_cal_data[0] = 330;
+    touch_cal_data[1] = -8;
+    touch_cal_data[3] = -21;
+    touch_cal_data[4] = 346;
+    touch_cal_data[6] = 1000;
+    
+    touch_calibrated = true;
+}
+
+// ============================ 显示驱动函数 ============================
+static void IRAM_ATTR dma_complete_callback() {
+    is_dma_busy = false;
+}
+
+static void my_disp_flush(lv_disp_drv_t* disp_drv, const lv_area_t* area, lv_color_t* color_p) {
+    // 帧率控制
+    uint32_t current_time = millis();
+    if (current_time - last_frame_time < target_frame_interval) {
+        lv_disp_flush_ready(disp_drv);
+        return;
+    }
+    last_frame_time = current_time;
+    
+    // 检查DMA是否忙
+    if (is_dma_busy) {
+        uint32_t wait_start = micros();
+        while (is_dma_busy && (micros() - wait_start < 1000)) {
+            delayMicroseconds(10);
+        }
+        
+        if (is_dma_busy) {
+            lv_disp_flush_ready(disp_drv);
+            return;
+        }
+    }
+    
+    uint32_t w = (area->x2 - area->x1 + 1);
+    uint32_t h = (area->y2 - area->y1 + 1);
+    
+    // 设置TFT显示窗口
+    tft.setAddrWindow(area->x1, area->y1, w, h);
+    
+    // 使用DMA传输数据
+    is_dma_busy = true;
+    tft.pushPixelsDMA((uint16_t*)color_p, w * h);
+    
+    lv_disp_flush_ready(disp_drv);
+}
+
+void display_init() {
+    // 初始化SPI
+    SPI.begin(TFT_SCLK_PIN, TFT_MISO_PIN, TFT_MOSI_PIN, TFT_CS_PIN);
+    SPI.setFrequency(SPI_FREQUENCY);
+    SPI.setDataMode(SPI_MODE0);
+    SPI.setBitOrder(MSBFIRST);
+    
+    // 初始化TFT
+    tft.begin();
+    tft.initDMA();
+    tft.setRotation(SCREEN_ROTATION);
+    tft.setSwapBytes(true);
+    tft.fillScreen(TFT_BLACK);
+    
+    // 设置DMA缓冲区
+    //tft.setBufferSize(DMA_BUFFER_SIZE);
+    
+    // 初始化LVGL显示缓冲区
+    lv_disp_draw_buf_init(&draw_buf, buf1, buf2, LVGL_BUFFER_SIZE);
+    
+    // 初始化显示驱动
+    lv_disp_drv_init(&disp_drv);
+    disp_drv.hor_res = SCREEN_WIDTH;
+    disp_drv.ver_res = SCREEN_HEIGHT;
+    disp_drv.flush_cb = my_disp_flush;
+    disp_drv.draw_buf = &draw_buf;
+    disp_drv.full_refresh = 0;
+    disp_drv.direct_mode = 0;
+    disp_drv.sw_rotate = 0;
+    disp_drv.antialiasing = 0;
+    
+    // 注册显示驱动
+    lv_disp_t* disp = lv_disp_drv_register(&disp_drv);
+    
+    // 设置简单主题
+    lv_theme_t* th = lv_theme_default_init(disp, 
+        lv_palette_main(LV_PALETTE_BLUE),
+        lv_palette_main(LV_PALETTE_RED),
+        LV_THEME_DEFAULT_DARK,
+        &lv_font_montserrat_14);
+    
+    lv_disp_set_theme(disp, th);
+    //lv_anim_set_time_default(100);
+}
+
+// ============================ GUI创建函数 ============================
+void create_load_screen() {
+    guiScreens.load = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(guiScreens.load, lv_color_black(), 0);
+    
+    lv_obj_t* label = lv_label_create(guiScreens.load);
+    lv_label_set_text(label, "系统启动中...");
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_text_color(label, lv_color_white(), 0);
+}
+
+void create_main_screen() {
+    guiScreens.main = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(guiScreens.main, lv_color_black(), 0);
+    
+    // 数据标签
+    guiScreens.label_data1 = lv_label_create(guiScreens.main);
+    lv_label_set_text(guiScreens.label_data1, "数据1: 0.00");
+    lv_obj_set_pos(guiScreens.label_data1, 10, 10);
+    lv_obj_set_style_text_color(guiScreens.label_data1, lv_color_white(), 0);
+    
+    guiScreens.label_data2 = lv_label_create(guiScreens.main);
+    lv_label_set_text(guiScreens.label_data2, "数据2: 0.00");
+    lv_obj_set_pos(guiScreens.label_data2, 10, 40);
+    lv_obj_set_style_text_color(guiScreens.label_data2, lv_color_white(), 0);
+    
+    // 舵机状态标签
+    guiScreens.label_servo1 = lv_label_create(guiScreens.main);
+    lv_label_set_text(guiScreens.label_servo1, "舵机1: 90.0°");
+    lv_obj_set_pos(guiScreens.label_servo1, 10, 70);
+    lv_obj_set_style_text_color(guiScreens.label_servo1, lv_color_white(), 0);
+    
+    // FPS显示
+    guiScreens.label_fps = lv_label_create(guiScreens.main);
+    lv_label_set_text(guiScreens.label_fps, "FPS: 0.0");
+    lv_obj_align(guiScreens.label_fps, LV_ALIGN_TOP_RIGHT, -10, 10);
+    lv_obj_set_style_text_color(guiScreens.label_fps, lv_color_white(), 0);
+}
+
+void setup_ui() {
+    create_load_screen();
+    create_main_screen();
+    lv_scr_load(guiScreens.load);
+}
+
+// ============================ GUI处理函数 ============================
+void process_gui_event(GuiEvent* event) {
+    switch (event->event_id) {
+        case GUI_EVENT_DATA_RECEIVED:
+            if (guiScreens.label_data1 && guiScreens.label_data2) {
+                static uint32_t last_update = 0;
+                uint32_t now = millis();
+                
+                // 限制更新频率（每200ms更新一次）
+                if (now - last_update > 200) {
+                    char buffer[32];
+                    snprintf(buffer, sizeof(buffer), "数据1: %.2f", event->data[0]);
+                    lv_label_set_text(guiScreens.label_data1, buffer);
+                    
+                    snprintf(buffer, sizeof(buffer), "数据2: %.2f", event->data[1]);
+                    lv_label_set_text(guiScreens.label_data2, buffer);
+                    
+                    last_update = now;
+                }
+            }
+            break;
+            
+        case GUI_EVENT_SERVO_MOVED:
+            if (guiScreens.label_servo1) {
+                static uint32_t last_update = 0;
+                uint32_t now = millis();
+                
+                // 限制更新频率（每500ms更新一次）
+                if (now - last_update > 500) {
+                    char buffer[32];
+                    snprintf(buffer, sizeof(buffer), "舵机1: %.1f°", event->data[0]);
+                    lv_label_set_text(guiScreens.label_servo1, buffer);
+                    last_update = now;
+                }
+            }
+            break;
+    }
+}
+
+bool send_gui_event(GuiEvent* event) {
+    if (guiEventQueue) {
+        return xQueueSend(guiEventQueue, event, 0) == pdTRUE;
+    }
+    return false;
+}
+
+// ============================ GUI任务函数 ============================
+void gui_task(void* pvParameters) {
+    lv_init();
+    display_init();
+    touch_init();
+    
+    guiMutex = xSemaphoreCreateMutex();
+    if (!guiMutex) {
+        Serial.println("GUI mutex creation failed!");
+        vTaskDelete(NULL);
+    }
+    
+    guiEventQueue = xQueueCreate(10, sizeof(GuiEvent));
+    
+    // 初始化触摸输入设备
+    lv_indev_drv_init(&indev_drv);
+    indev_drv.type = LV_INDEV_TYPE_POINTER;
+    //indev_drv.read_cb = touchpad_read;
+    touch_indev = lv_indev_drv_register(&indev_drv);
+    
+    setup_ui();
+    
+    gui_frame_count = 0;
+    last_fps_time = xTaskGetTickCount();
+    last_frame_time = millis();
+    
+    const TickType_t guiTickPeriod = pdMS_TO_TICKS(LVGL_TICK_PERIOD_MS);
+    TickType_t lastTick = xTaskGetTickCount();
+    
+    vTaskDelay(pdMS_TO_TICKS(100));
+    
+    while (1) {
+        // 处理LVGL任务
+        lv_task_handler();
+        
+        // 处理GUI事件
+        GuiEvent event;
+        while (xQueueReceive(guiEventQueue, &event, 0) == pdTRUE) {
+            process_gui_event(&event);
+        }
+        
+        // 检查界面切换
+        if (guiScreenSwitchFlag != lastSwitchFlag) {
+            if (guiScreenSwitchFlag == 1 && currentGuiState == GUI_STATE_LOAD) {
+                if (xSemaphoreTake(guiMutex, pdMS_TO_TICKS(5))) {
+                    lv_scr_load(guiScreens.main);
+                    currentGuiState = GUI_STATE_MAIN;
+                    xSemaphoreGive(guiMutex);
+                }
+            }
+            lastSwitchFlag = guiScreenSwitchFlag;
+        }
+        
+        // 更新FPS显示
+        gui_frame_count++;
+        uint32_t current_time = xTaskGetTickCount();
+        if (current_time - last_fps_time >= pdMS_TO_TICKS(1000)) {
+            current_fps = (float)gui_frame_count * 1000.0f / ((current_time - last_fps_time) * portTICK_PERIOD_MS);
+            gui_frame_count = 0;
+            last_fps_time = current_time;
+            
+            if (guiScreens.label_fps && currentGuiState == GUI_STATE_MAIN) {
+                char buffer[32];
+                snprintf(buffer, sizeof(buffer), "FPS: %.1f", current_fps);
+                lv_label_set_text(guiScreens.label_fps, buffer);
+            }
+        }
+        
+        // 每5帧让出CPU一次
+        static uint8_t frame_counter = 0;
+        if (++frame_counter >= 5) {
+            frame_counter = 0;
+            taskYIELD();
+        }
+        
+        vTaskDelayUntil(&lastTick, guiTickPeriod);
+    }
+}
+
+// ============================ 串口接收任务 ============================
+void receiveTask(void* pvParameters) {
+    char buffer[BUFFER_SIZE];
+    char tempBuffer[BUFFER_SIZE];
+    int index = 0;
+    DataPacket packet;
+    
+    Serial.begin(BAUDRATE, SERIAL_8N1, UART0_RX_PIN, UART0_TX_PIN);
+    
+    while (1) {
+        int bytesAvailable = Serial.available();
+        
+        if (bytesAvailable > 0) {
+            char c = Serial.read();
+            
+            if (c == '\r') continue;
+            
+            if (c == '\n') {
+                buffer[index] = '\0';
+                
+                strcpy(tempBuffer, buffer);
+                char* token = strtok(tempBuffer, " ");
+                int count = 0;
+                
+                while (token != NULL && count < 6) {
+                    packet.data[count] = atof(token);
+                    token = strtok(NULL, " ");
+                    count++;
+                }
+                
+                if (count == 6) {
+                    packet.timestamp = xTaskGetTickCount();
+                    
+                    // 界面切换逻辑
+                    static float lastData0 = 0.0f;
+                    if (guiScreenSwitchFlag == 0 && packet.data[0] != 0.0f && lastData0 == 0.0f) {
+                        guiScreenSwitchFlag = 1;
+                    }
+                    lastData0 = packet.data[0];
+                    
+                    // 发送GUI事件
+                    GuiEvent guiEvent;
+                    guiEvent.event_id = GUI_EVENT_DATA_RECEIVED;
+                    for (int i = 0; i < 6; i++) {
+                        guiEvent.data[i] = packet.data[i];
+                    }
+                    send_gui_event(&guiEvent);
+                    
+                    // 发送到队列
+                    if (xQueueSend(dataQueue, &packet, 0) != pdTRUE) {
+                        DataPacket temp;
+                        xQueueReceive(dataQueue, &temp, 0);
+                        xQueueSend(dataQueue, &packet, 0);
+                    }
+                }
+                
+                index = 0;
+            } else if (index < BUFFER_SIZE - 1) {
+                buffer[index++] = c;
+            }
+            
+            if (bytesAvailable > 1) {
+                continue;
+            }
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+
+// ============================ 串口发送任务 ============================
+void transmitTask(void* pvParameters) {
+    DataPacket packet;
+    char outputA[32];
+    char outputB[32];
+    
+    Serial1.begin(BAUDRATE, SERIAL_8N1, UART1_RX_PIN, UART1_TX_PIN);
+    
+    while (1) {
+        if (xQueueReceive(dataQueue, &packet, pdMS_TO_TICKS(100)) == pdTRUE) {
+            // 角度转弧度
+            float radianA = packet.data[0] * PI / 180.0f;
+            float radianB = packet.data[1] * PI / 180.0f;
+            
+            // 发送数据A
+            snprintf(outputA, sizeof(outputA), "A%.2f\r\n", radianA);
+            Serial1.print(outputA);
+            
+            // 发送数据B
+            snprintf(outputB, sizeof(outputB), "B%.2f\r\n", radianB);
+            Serial1.print(outputB);
+            
+            // 更新舵机角度
+            if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                for (int i = 0; i < 4; i++) {
+                    float angle = packet.data[2 + i];
+                    if (angle < MIN_ANGLE) angle = MIN_ANGLE;
+                    if (angle > MAX_ANGLE) angle = MAX_ANGLE;
+                    currentServoAngles[i] = angle;
+                }
+                xSemaphoreGive(servoMutex);
+                
+                // 发送GUI事件
+                GuiEvent guiEvent;
+                guiEvent.event_id = GUI_EVENT_SERVO_MOVED;
+                for (int i = 0; i < 4; i++) {
+                    guiEvent.data[i] = currentServoAngles[i];
+                }
+                send_gui_event(&guiEvent);
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        
+        // 心跳包
+        static TickType_t lastHeartbeat = 0;
+        TickType_t now = xTaskGetTickCount();
+        if (now - lastHeartbeat > pdMS_TO_TICKS(1000)) {
+            Serial1.print("ALIVE\r\n");
+            lastHeartbeat = now;
+        }
+    }
+}
+
+// ============================ 舵机控制任务 ============================
+void servoControlTask(void* pvParameters) {
+    ESP32PWM::allocateTimer(0);
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+    
+    servos[0].setPeriodHertz(50);
+    servos[0].attach(SERVO1_PIN, 500, 2400);
+    
+    servos[1].setPeriodHertz(50);
+    servos[1].attach(SERVO2_PIN, 500, 2400);
+    
+    servos[2].setPeriodHertz(50);
+    servos[2].attach(SERVO3_PIN, 500, 2400);
+    
+    servos[3].setPeriodHertz(50);
+    servos[3].attach(SERVO4_PIN, 500, 2400);
+    
+    for (int i = 0; i < 4; i++) {
+        servos[i].write(currentServoAngles[i]);
+    }
+    
+    while (1) {
+        float angles[4];
+        
+        if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            for (int i = 0; i < 4; i++) {
+                angles[i] = currentServoAngles[i];
+            }
+            xSemaphoreGive(servoMutex);
+        }
+        
+        for (int i = 0; i < 4; i++) {
+            servos[i].write(angles[i]);
+        }
+        
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// ============================ 系统初始化 ============================
+void system_init() {
+    spiMutex = xSemaphoreCreateMutex();
+    if (!spiMutex) {
+        Serial.println("SPI mutex creation failed!");
+        while(1);
+    }
+    
+    servoMutex = xSemaphoreCreateMutex();
+    if (!servoMutex) {
+        Serial.println("Servo mutex creation failed!");
+        while(1);
+    }
+    
+    dataQueue = xQueueCreate(10, sizeof(DataPacket));
+    if (!dataQueue) {
+        Serial.println("Data queue creation failed!");
+        while(1);
+    }
+}
+
+// ============================ 主函数 ============================
+void setup() {
+    Serial.begin(115200);
+    Serial.println("系统启动中...");
+    
+    Serial.printf("ESP32 Chip ID: %04X\n", (uint16_t)(ESP.getEfuseMac() >> 32));
+    Serial.printf("Free Heap: %d bytes\n", esp_get_free_heap_size());
+    Serial.printf("Flash Size: %d bytes\n", ESP.getFlashChipSize());
+    
+    system_init();
+    
+    // 任务优先级配置
+    const int guiTaskPriority = 3;
+    const int receiveTaskPriority = 5;
+    const int transmitTaskPriority = 4;
+    const int servoTaskPriority = 2;
+    
+    // 创建接收任务（核心0，最高优先级）
+    xTaskCreatePinnedToCore(
+        receiveTask,
+        "UART0_Rx",
+        SERIAL_TASK_STACK_SIZE,
+        NULL,
+        receiveTaskPriority,
+        &receiveTaskHandle,
+        0
+    );
+    
+    // 创建发送任务（核心0，次高优先级）
+    xTaskCreatePinnedToCore(
+        transmitTask,
+        "UART1_Tx",
+        SERIAL_TASK_STACK_SIZE,
+        NULL,
+        transmitTaskPriority,
+        &transmitTaskHandle,
+        0
+    );
+    
+    // 创建舵机控制任务（核心1，低优先级）
+    xTaskCreatePinnedToCore(
+        servoControlTask,
+        "ServoCtrl",
+        SERVO_TASK_STACK_SIZE,
+        NULL,
+        servoTaskPriority,
+        &servoTaskHandle,
+        1
+    );
+    
+    // 创建GUI任务（核心1，最低优先级）
+    xTaskCreatePinnedToCore(
+        gui_task,
+        "GUI_Task",
+        GUI_TASK_STACK_SIZE,
+        NULL,
+        guiTaskPriority,
+        &guiTaskHandle,
+        1
+    );
+    
+    Serial.println("所有任务创建成功!");
+    Serial.println("系统启动完成，等待数据...");
+    
+    vTaskDelete(NULL);
+}
+
+void loop() {
+    // FreeRTOS任务接管
+}

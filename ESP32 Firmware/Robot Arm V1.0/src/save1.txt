@@ -1,0 +1,320 @@
+#include <Arduino.h>
+//#include <FreeRTOS.h>
+//#include <queue.h>
+#include <ESP32Servo.h>
+#include <math.h>
+
+// 串口配置
+#define UART0_RX_PIN 3
+#define UART0_TX_PIN 1
+#define UART1_RX_PIN 2
+#define UART1_TX_PIN 4
+#define BAUDRATE 115200
+#define BUFFER_SIZE 128
+
+// 舵机配置（根据实际连接修改引脚）
+#define SERVO1_PIN 13
+#define SERVO2_PIN 12
+#define SERVO3_PIN 14
+#define SERVO4_PIN 27
+
+// 舵机角度限制（根据舵机规格调整）
+#define MIN_ANGLE 0
+#define MAX_ANGLE 180
+
+// 数学常数
+#ifndef PI
+#define PI 3.14159265358979323846
+#endif
+
+// 数据队列结构体
+typedef struct {
+    float data[6];
+    TickType_t timestamp;
+} DataPacket;
+
+// 全局变量
+QueueHandle_t dataQueue;
+Servo servos[4];
+TaskHandle_t receiveTaskHandle = NULL;
+TaskHandle_t transmitTaskHandle = NULL;
+TaskHandle_t servoTaskHandle = NULL;
+
+// 互斥锁保护舵机数据
+SemaphoreHandle_t servoMutex;
+float currentServoAngles[4] = {90.0, 90.0, 90.0, 90.0};  // 默认90度
+
+// 接收任务函数
+void receiveTask(void *pvParameters) {
+    char buffer[BUFFER_SIZE];
+    char tempBuffer[BUFFER_SIZE];
+    int index = 0;
+    DataPacket packet;
+    
+    Serial.begin(BAUDRATE, SERIAL_8N1, UART0_RX_PIN, UART0_TX_PIN);
+    
+    while (1) {
+        // 检查串口数据
+        int bytesAvailable = Serial.available();
+        
+        if (bytesAvailable > 0) {
+            char c = Serial.read();
+            
+            // 检测结束符
+            if (c == '\r') {
+                continue;
+            }
+            
+            if (c == '\n') {
+                buffer[index] = '\0';
+                
+                // 解析数据
+                strcpy(tempBuffer, buffer);
+                char *token = strtok(tempBuffer, " ");
+                int count = 0;
+                
+                while (token != NULL && count < 6) {
+                    packet.data[count] = atof(token);
+                    token = strtok(NULL, " ");
+                    count++;
+                }
+                
+                // 确保解析了6个数据
+                if (count == 6) {
+                    packet.timestamp = xTaskGetTickCount();
+                    
+                    // 发送到队列
+                    if (xQueueSend(dataQueue, &packet, 0) != pdTRUE) {
+                        // 队列满，丢弃最旧的数据
+                        DataPacket temp;
+                        xQueueReceive(dataQueue, &temp, 0);
+                        xQueueSend(dataQueue, &packet, 0);
+                    }
+                }
+                
+                index = 0;  // 重置索引
+            } else if (index < BUFFER_SIZE - 1) {
+                buffer[index++] = c;
+            }
+            
+            // 如果还有数据，继续读取
+            if (bytesAvailable > 1) {
+                continue;
+            }
+        }
+        
+        // 添加短延时，让出CPU
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+}
+
+// 发送任务函数 - 已修改
+void transmitTask(void *pvParameters) {
+    DataPacket packet;
+    char outputA[32];  // A数据输出缓冲区
+    char outputB[32];  // B数据输出缓冲区
+    
+    Serial1.begin(BAUDRATE, SERIAL_8N1, UART1_RX_PIN, UART1_TX_PIN);
+    
+    while (1) {
+        // 从队列接收数据，最多等待100ms
+        if (xQueueReceive(dataQueue, &packet, pdMS_TO_TICKS(100)) == pdTRUE) {
+            // 将前两个数据从角度转换为弧度
+            float radianA = packet.data[0] * PI / 180.0f;
+            float radianB = packet.data[1] * PI / 180.0f;
+            
+            // 构建发送字符串A：A[弧度值]\r\n
+            // dtostrf()函数确保精确的2位小数格式
+            dtostrf(radianA, 1, 2, outputA);
+            // 或者使用snprintf：snprintf(outputA, sizeof(outputA), "A%.2f\r\n", radianA);
+            
+            // 构建完整的带标识符的字符串
+            char finalOutputA[32];
+            snprintf(finalOutputA, sizeof(finalOutputA), "A%s\r\n", outputA);
+            
+            // 构建发送字符串B：B[弧度值]\r\n
+            dtostrf(radianB, 1, 2, outputB);
+            char finalOutputB[32];
+            snprintf(finalOutputB, sizeof(finalOutputB), "B%s\r\n", outputB);
+            
+            // 分别通过串口1发送
+            Serial1.print(finalOutputA);
+            Serial1.print(finalOutputB);
+            
+            // 可选：打印调试信息到串口0（调试用）
+            // Serial.printf("Sent: %s", finalOutputA);
+            // Serial.printf("Sent: %s", finalOutputB);
+            
+            // 更新舵机角度（使用后4个数据，保持原逻辑）
+            if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                for (int i = 0; i < 4; i++) {
+                    // 限幅保护
+                    float angle = packet.data[2 + i];
+                    if (angle < MIN_ANGLE) angle = MIN_ANGLE;
+                    if (angle > MAX_ANGLE) angle = MAX_ANGLE;
+                    currentServoAngles[i] = angle;
+                }
+                xSemaphoreGive(servoMutex);
+            }
+        } else {
+            // 队列为空时，让出CPU
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        
+        // 定期发送心跳包（可选）
+        static TickType_t lastHeartbeat = 0;
+        TickType_t now = xTaskGetTickCount();
+        if (now - lastHeartbeat > pdMS_TO_TICKS(1000)) {
+            Serial1.print("SYSTEM_ALIVE\r\n");
+            lastHeartbeat = now;
+        }
+    }
+}
+
+// 舵机控制任务函数
+void servoControlTask(void *pvParameters) {
+    // 初始化舵机
+    ESP32PWM::allocateTimer(0);
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+    
+    servos[0].setPeriodHertz(50);  // 标准50Hz舵机信号
+    servos[0].attach(SERVO1_PIN, 500, 2400);  // 调整脉宽范围
+    
+    servos[1].setPeriodHertz(50);
+    servos[1].attach(SERVO2_PIN, 500, 2400);
+    
+    servos[2].setPeriodHertz(50);
+    servos[2].attach(SERVO3_PIN, 500, 2400);
+    
+    servos[3].setPeriodHertz(50);
+    servos[3].attach(SERVO4_PIN, 500, 2400);
+    
+    // 初始位置
+    for (int i = 0; i < 4; i++) {
+        servos[i].write(currentServoAngles[i]);
+    }
+    
+    while (1) {
+        float angles[4];
+        
+        // 获取当前角度
+        if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            for (int i = 0; i < 4; i++) {
+                angles[i] = currentServoAngles[i];
+            }
+            xSemaphoreGive(servoMutex);
+        }
+        
+        // 更新舵机角度
+        for (int i = 0; i < 4; i++) {
+            servos[i].write(angles[i]);
+        }
+        
+        // 控制任务频率（50Hz，适合舵机控制）
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+// 备用方案：更高效的发送任务版本
+void transmitTaskOptimized(void *pvParameters) {
+    DataPacket packet;
+    // 使用固定缓冲区避免动态分配
+    char outputBuffer[64];
+    
+    Serial1.begin(BAUDRATE, SERIAL_8N1, UART1_RX_PIN, UART1_TX_PIN);
+    
+    while (1) {
+        // 从队列接收数据
+        if (xQueueReceive(dataQueue, &packet, pdMS_TO_TICKS(100)) == pdTRUE) {
+            // 角度转弧度
+            float radianA = packet.data[0] * PI / 180.0f;
+            float radianB = packet.data[1] * PI / 180.0f;
+            
+            // 方案1：使用snprintf一次性格式化两个数据
+            // 但根据要求需要分别发送，所以还是分开处理
+            
+            // 发送数据A
+            snprintf(outputBuffer, sizeof(outputBuffer), "A%.2f\r\n", radianA);
+            Serial1.print(outputBuffer);
+            
+            // 发送数据B
+            snprintf(outputBuffer, sizeof(outputBuffer), "B%.2f\r\n", radianB);
+            Serial1.print(outputBuffer);
+            
+            // 更新舵机角度
+            if (xSemaphoreTake(servoMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+                for (int i = 0; i < 4; i++) {
+                    // 限幅保护
+                    float angle = packet.data[2 + i];
+                    if (angle < MIN_ANGLE) angle = MIN_ANGLE;
+                    if (angle > MAX_ANGLE) angle = MAX_ANGLE;
+                    currentServoAngles[i] = angle;
+                }
+                xSemaphoreGive(servoMutex);
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+    }
+}
+
+void setup() {
+    // 创建互斥锁
+    servoMutex = xSemaphoreCreateMutex();
+    if (servoMutex == NULL) {
+        while (1);  // 互斥锁创建失败
+    }
+    
+    // 创建队列，最多存储5组数据
+    dataQueue = xQueueCreate(5, sizeof(DataPacket));
+    if (dataQueue == NULL) {
+        while (1);  // 队列创建失败
+    }
+    
+    // 任务优先级调整
+    const int receivePriority = 2;    // 中等优先级
+    const int servoPriority = 2;      // 中等优先级
+    const int transmitPriority = 1;   // 较低优先级
+    
+    // 创建接收任务（核心1）
+    xTaskCreatePinnedToCore(
+        receiveTask,
+        "UART0_Rx",
+        4096,
+        NULL,
+        receivePriority,
+        &receiveTaskHandle,
+        1
+    );
+    
+    // 创建舵机控制任务（核心1）
+    xTaskCreatePinnedToCore(
+        servoControlTask,
+        "ServoCtrl",
+        4096,
+        NULL,
+        servoPriority,
+        &servoTaskHandle,
+        1
+    );
+    
+    // 创建发送任务（核心0）
+    xTaskCreatePinnedToCore(
+        transmitTask,          // 使用修改后的发送任务
+        "UART1_Tx",
+        4096,
+        NULL,
+        transmitPriority,
+        &transmitTaskHandle,
+        0
+    );
+    
+    // 删除默认任务
+    vTaskDelete(NULL);
+}
+
+void loop() {
+    // FreeRTOS任务接管，此函数不会执行
+}
